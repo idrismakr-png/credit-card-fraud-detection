@@ -38,6 +38,8 @@ The workflow reports precision, recall, F1-score, ROC-AUC, average precision, ba
 
 New results are written to the output directory and are not automatically committed.
 
+> **Reproducibility note:** The three comparison images currently stored in the repository root are retained from the earlier analysis. The updated script changes the preprocessing and cross-validation workflow, so regenerate the figures and metrics with the command below before treating them as results from the revised experiment.
+
 ## Run locally
 
 Python 3.10 or later is recommended.
