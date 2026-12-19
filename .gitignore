@@ -216,3 +216,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local dataset and generated experiment outputs
+creditcard.csv
+data/
+results/
