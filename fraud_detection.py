@@ -1,290 +1,356 @@
-# -*- coding: utf-8 -*-
+"""Compare supervised-learning baselines for credit-card fraud detection.
+
+The dataset is expected to contain numeric features and a binary target column
+named Class. Resampling and scaling are performed inside each cross-validation
+fold through an imbalanced-learn pipeline, keeping the hold-out test set in its
+original class distribution.
 """
 
-# -*- coding: utf-8 -*-
-"""
-Machine Learning for Real-World Data Analytics
-Supervised Learning: Classification - Credit Card Fraud Detection
+from __future__ import annotations
 
-Author: Idris Muhammad Abubakar
-Date: June, 2026
-"""
-
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
-from sklearn.model_selection import train_test_split, GridSearchCV, RandomizedSearchCV, cross_val_score
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import LogisticRegression
-from sklearn.tree import DecisionTreeClassifier
-from sklearn.svm import SVC
-from sklearn.metrics import (precision_score, recall_score, f1_score, roc_auc_score, 
-                             roc_curve, confusion_matrix, classification_report)
-from imblearn.under_sampling import RandomUnderSampler
+import argparse
+import json
 import time
-import warnings
-warnings.filterwarnings('ignore')
+from pathlib import Path
+from typing import Any
 
-# ============================================================
-# 1. LOAD DATASET
-# ============================================================
-print("="*70)
-print("COEN807 TERM PROJECT - CREDIT CARD FRAUD DETECTION")
-print("="*70)
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from imblearn.pipeline import Pipeline
+from imblearn.under_sampling import RandomUnderSampler
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    average_precision_score,
+    balanced_accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+    roc_curve,
+)
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+from sklearn.tree import DecisionTreeClassifier
 
-# Update this path to where your dataset is located
-file_path = r'D:/i00816741/Desktop/PG ABU/MPhil/2026/1st Semester Lectures/COEN 807 Machine Learning/Assignment/Term Project/creditcard.csv'
 
-df = pd.read_csv(file_path)
-X = df.drop('Class', axis=1)
-y = df['Class']
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Train and compare fraud-detection classifiers."
+    )
+    parser.add_argument(
+        "--data",
+        type=Path,
+        default=Path("creditcard.csv"),
+        help="Path to the dataset CSV (default: ./creditcard.csv).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("results"),
+        help="Directory for metrics and plots (default: ./results).",
+    )
+    parser.add_argument("--test-size", type=float, default=0.30)
+    parser.add_argument("--random-state", type=int, default=42)
+    parser.add_argument("--cv-folds", type=int, default=5)
+    parser.add_argument(
+        "--n-jobs",
+        type=int,
+        default=-1,
+        help="Parallel jobs for grid search; use 1 if memory is limited.",
+    )
+    return parser.parse_args()
 
-print(f"\nDataset shape: {df.shape}")
-print(f"Fraud cases: {df['Class'].sum()}")
-print(f"Legitimate cases: {len(df) - df['Class'].sum()}")
-print(f"Fraud percentage: {df['Class'].mean()*100:.4f}%")
 
-# ============================================================
-# 2. TRAIN-TEST SPLIT
-# ============================================================
-X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.3, random_state=42, stratify=y)
-print(f"\nTraining set size: {len(X_train)}")
-print(f"Test set size: {len(X_test)}")
+def load_dataset(path: Path) -> tuple[pd.DataFrame, pd.Series]:
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Dataset not found: {path}. Download creditcard.csv and pass "
+            "--data PATH, or place it in the project root."
+        )
 
-# ============================================================
-# 3. HANDLE CLASS IMBALANCE (UNDERSAMPLING)
-# ============================================================
-rus = RandomUnderSampler(random_state=42)
-X_train_balanced, y_train_balanced = rus.fit_resample(X_train, y_train)
-print(f"\nBalanced training set size: {len(X_train_balanced)}")
-print(f"Fraud cases in balanced set: {sum(y_train_balanced)}")
-print(f"Legitimate cases in balanced set: {len(y_train_balanced) - sum(y_train_balanced)}")
+    data = pd.read_csv(path)
+    if "Class" not in data.columns:
+        raise ValueError("The dataset must contain a target column named 'Class'.")
+    if data.empty:
+        raise ValueError("The dataset is empty.")
 
-# ============================================================
-# 4. FEATURE SCALING
-# ============================================================
-scaler = StandardScaler()
-X_train_scaled = scaler.fit_transform(X_train_balanced)
-X_test_scaled = scaler.transform(X_test)
-print("\nFeature scaling complete.")
+    target = data["Class"]
+    classes = set(pd.Series(target.dropna().unique()).tolist())
+    if classes != {0, 1}:
+        raise ValueError(
+            "The Class column must contain both binary labels 0 (legitimate) "
+            "and 1 (fraud)."
+        )
+    if data.isna().any().any():
+        raise ValueError(
+            "The dataset contains missing values. Resolve them explicitly "
+            "before running this baseline."
+        )
 
-# ============================================================
-# 5. MODEL 1: LOGISTIC REGRESSION
-# ============================================================
-print("\n" + "="*70)
-print("MODEL 1: LOGISTIC REGRESSION")
-print("="*70)
+    features = data.drop(columns=["Class"])
+    if not all(pd.api.types.is_numeric_dtype(dtype) for dtype in features.dtypes):
+        raise ValueError("All predictor columns must be numeric.")
+    if not np.isfinite(features.to_numpy(dtype=float)).all():
+        raise ValueError("Predictor columns contain infinite or non-finite values.")
 
-start_time = time.time()
-lr = LogisticRegression(random_state=42, max_iter=1000)
-lr.fit(X_train_scaled, y_train_balanced)
-lr_time = time.time() - start_time
+    return features, target.astype(int)
 
-y_pred_lr = lr.predict(X_test_scaled)
-y_proba_lr = lr.predict_proba(X_test_scaled)[:, 1]
 
-print(f"Training Time: {lr_time:.2f} seconds")
-print(f"Precision: {precision_score(y_test, y_pred_lr):.4f}")
-print(f"Recall: {recall_score(y_test, y_pred_lr):.4f}")
-print(f"F1-Score: {f1_score(y_test, y_pred_lr):.4f}")
-print(f"AUC-ROC: {roc_auc_score(y_test, y_proba_lr):.4f}")
+def build_pipeline(estimator: Any, random_state: int) -> Pipeline:
+    return Pipeline(
+        steps=[
+            ("sampling", RandomUnderSampler(random_state=random_state)),
+            ("scaling", StandardScaler()),
+            ("classifier", estimator),
+        ]
+    )
 
-# ============================================================
-# 6. MODEL 2: DECISION TREE (with hyperparameter tuning)
-# ============================================================
-print("\n" + "="*70)
-print("MODEL 2: DECISION TREE")
-print("="*70)
 
-param_grid_dt = {
-    'max_depth': [3, 5, 7, 10, None],
-    'min_samples_split': [2, 5, 10],
-    'min_samples_leaf': [1, 2, 4],
-    'criterion': ['gini', 'entropy']
-}
+def evaluate_model(
+    name: str,
+    search: GridSearchCV,
+    x_train: pd.DataFrame,
+    y_train: pd.Series,
+    x_test: pd.DataFrame,
+    y_test: pd.Series,
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
+    started = time.perf_counter()
+    search.fit(x_train, y_train)
+    elapsed = time.perf_counter() - started
 
-start_time = time.time()
-dt_grid = GridSearchCV(DecisionTreeClassifier(random_state=42), param_grid_dt, cv=5, scoring='f1', n_jobs=-1)
-dt_grid.fit(X_train_scaled, y_train_balanced)
-dt_time = time.time() - start_time
+    estimator = search.best_estimator_
+    predictions = estimator.predict(x_test)
+    probabilities = estimator.predict_proba(x_test)[:, 1]
 
-best_dt = dt_grid.best_estimator_
-print(f"Best parameters: {dt_grid.best_params_}")
-print(f"Tuning Time: {dt_time:.2f} seconds")
+    metrics: dict[str, Any] = {
+        "model": name,
+        "precision": precision_score(y_test, predictions, zero_division=0),
+        "recall": recall_score(y_test, predictions, zero_division=0),
+        "f1_score": f1_score(y_test, predictions, zero_division=0),
+        "roc_auc": roc_auc_score(y_test, probabilities),
+        "average_precision": average_precision_score(y_test, probabilities),
+        "balanced_accuracy": balanced_accuracy_score(y_test, predictions),
+        "best_cv_f1": search.best_score_,
+        "training_and_search_time_seconds": elapsed,
+        "best_parameters": json.dumps(search.best_params_, sort_keys=True),
+    }
+    print(f"\n{'=' * 68}\n{name}\n{'=' * 68}")
+    print(f"Best parameters: {search.best_params_}")
+    print(f"Cross-validation F1: {search.best_score_:.4f}")
+    print(f"Hold-out precision: {metrics['precision']:.4f}")
+    print(f"Hold-out recall: {metrics['recall']:.4f}")
+    print(f"Hold-out F1: {metrics['f1_score']:.4f}")
+    print(f"Hold-out ROC-AUC: {metrics['roc_auc']:.4f}")
+    print(f"Hold-out average precision: {metrics['average_precision']:.4f}")
+    print(
+        classification_report(
+            y_test,
+            predictions,
+            target_names=["Legitimate", "Fraud"],
+            zero_division=0,
+        )
+    )
+    return metrics, predictions, probabilities
 
-y_pred_dt = best_dt.predict(X_test_scaled)
-y_proba_dt = best_dt.predict_proba(X_test_scaled)[:, 1]
 
-print(f"Precision: {precision_score(y_test, y_pred_dt):.4f}")
-print(f"Recall: {recall_score(y_test, y_pred_dt):.4f}")
-print(f"F1-Score: {f1_score(y_test, y_pred_dt):.4f}")
-print(f"AUC-ROC: {roc_auc_score(y_test, y_proba_dt):.4f}")
+def save_visualisations(
+    output_dir: Path,
+    y_test: pd.Series,
+    results: dict[str, dict[str, Any]],
+) -> None:
+    # ROC curves
+    fig, ax = plt.subplots(figsize=(9, 7))
+    for name, result in results.items():
+        false_positive_rate, true_positive_rate, _ = roc_curve(
+            y_test, result["probabilities"]
+        )
+        auc = roc_auc_score(y_test, result["probabilities"])
+        ax.plot(
+            false_positive_rate,
+            true_positive_rate,
+            linewidth=2,
+            label=f"{name} (AUC = {auc:.3f})",
+        )
+    ax.plot([0, 1], [0, 1], linestyle="--", label="Random baseline")
+    ax.set(
+        xlabel="False Positive Rate",
+        ylabel="True Positive Rate (Recall)",
+        title="ROC Curves — Credit Card Fraud Detection",
+    )
+    ax.legend(loc="lower right")
+    ax.grid(alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(output_dir / "model_comparison_roc.png", dpi=300)
+    plt.close(fig)
 
-# ============================================================
-# 7. MODEL 3: SVM (with hyperparameter tuning)
-# ============================================================
-print("\n" + "="*70)
-print("MODEL 3: SUPPORT VECTOR MACHINE")
-print("="*70)
+    # Metric comparison includes average precision because the positive class
+    # is rare and precision-recall behaviour is operationally important.
+    metric_names = [
+        "precision",
+        "recall",
+        "f1_score",
+        "roc_auc",
+        "average_precision",
+    ]
+    labels = ["Precision", "Recall", "F1", "ROC-AUC", "Avg. precision"]
+    model_names = list(results)
+    x = np.arange(len(metric_names))
+    width = 0.8 / max(len(model_names), 1)
 
-param_grid_svm = {'C': [0.1, 1, 10, 100], 'gamma': [0.001, 0.01, 0.1, 1]}
+    fig, ax = plt.subplots(figsize=(12, 6))
+    for index, name in enumerate(model_names):
+        values = [results[name]["metrics"][metric] for metric in metric_names]
+        offsets = x - 0.4 + width / 2 + index * width
+        ax.bar(offsets, values, width, label=name)
+    ax.set(
+        ylabel="Score",
+        title="Hold-out Performance Comparison",
+        xticks=x,
+        xticklabels=labels,
+        ylim=(0, 1.05),
+    )
+    ax.legend()
+    ax.grid(axis="y", alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(output_dir / "model_comparison_barchart.png", dpi=300)
+    plt.close(fig)
 
-start_time = time.time()
-svm_grid = GridSearchCV(SVC(kernel='rbf', random_state=42, probability=True), 
-                         param_grid_svm, cv=5, scoring='f1', n_jobs=-1)
-svm_grid.fit(X_train_scaled, y_train_balanced)
-svm_time = time.time() - start_time
+    # Confusion matrices are computed on the original imbalanced test set.
+    fig, axes = plt.subplots(1, len(model_names), figsize=(5 * len(model_names), 4))
+    if len(model_names) == 1:
+        axes = [axes]
+    for ax, name in zip(axes, model_names):
+        matrix = confusion_matrix(y_test, results[name]["predictions"], labels=[0, 1])
+        image = ax.imshow(matrix, interpolation="nearest")
+        ax.set(
+            title=name,
+            xlabel="Predicted label",
+            ylabel="True label",
+            xticks=[0, 1],
+            yticks=[0, 1],
+            xticklabels=["Legitimate", "Fraud"],
+            yticklabels=["Legitimate", "Fraud"],
+        )
+        threshold = matrix.max() / 2 if matrix.size else 0
+        for row in range(matrix.shape[0]):
+            for column in range(matrix.shape[1]):
+                ax.text(
+                    column,
+                    row,
+                    f"{matrix[row, column]:,}",
+                    ha="center",
+                    va="center",
+                    color="white" if matrix[row, column] > threshold else "black",
+                )
+    fig.colorbar(image, ax=axes, fraction=0.025, pad=0.04, label="Transactions")
+    fig.suptitle("Confusion Matrices — Hold-out Test Set")
+    fig.tight_layout()
+    fig.savefig(output_dir / "model_comparison_confusion_matrices.png", dpi=300)
+    plt.close(fig)
 
-best_svm = svm_grid.best_estimator_
-print(f"Best parameters: C={svm_grid.best_params_['C']}, gamma={svm_grid.best_params_['gamma']}")
-print(f"Tuning Time: {svm_time:.2f} seconds")
 
-y_pred_svm = best_svm.predict(X_test_scaled)
-y_proba_svm = best_svm.predict_proba(X_test_scaled)[:, 1]
+def main() -> None:
+    args = parse_args()
+    if not 0 < args.test_size < 1:
+        raise ValueError("--test-size must be between 0 and 1.")
+    if args.cv_folds < 2:
+        raise ValueError("--cv-folds must be at least 2.")
 
-print(f"Precision: {precision_score(y_test, y_pred_svm):.4f}")
-print(f"Recall: {recall_score(y_test, y_pred_svm):.4f}")
-print(f"F1-Score: {f1_score(y_test, y_pred_svm):.4f}")
-print(f"AUC-ROC: {roc_auc_score(y_test, y_proba_svm):.4f}")
+    x, y = load_dataset(args.data)
+    print("CREDIT CARD FRAUD DETECTION")
+    print(f"Dataset shape: {x.shape[0]:,} rows x {x.shape[1]} features")
+    print(f"Fraud cases: {(y == 1).sum():,}")
+    print(f"Legitimate cases: {(y == 0).sum():,}")
+    print(f"Fraud prevalence: {y.mean() * 100:.4f}%")
 
-# ============================================================
-# 8. COMPARISON SUMMARY TABLE
-# ============================================================
-print("\n" + "="*70)
-print("SUMMARY: MODEL COMPARISON")
-print("="*70)
+    x_train, x_test, y_train, y_test = train_test_split(
+        x,
+        y,
+        test_size=args.test_size,
+        random_state=args.random_state,
+        stratify=y,
+    )
+    if int(y_train.value_counts().min()) < args.cv_folds:
+        raise ValueError(
+            "The minority class in the training split has fewer examples "
+            "than the requested number of CV folds."
+        )
 
-summary_data = {
-    'Model': ['Logistic Regression', 'Decision Tree', 'SVM'],
-    'Precision': [
-        precision_score(y_test, y_pred_lr),
-        precision_score(y_test, y_pred_dt),
-        precision_score(y_test, y_pred_svm)
-    ],
-    'Recall': [
-        recall_score(y_test, y_pred_lr),
-        recall_score(y_test, y_pred_dt),
-        recall_score(y_test, y_pred_svm)
-    ],
-    'F1-Score': [
-        f1_score(y_test, y_pred_lr),
-        f1_score(y_test, y_pred_dt),
-        f1_score(y_test, y_pred_svm)
-    ],
-    'AUC-ROC': [
-        roc_auc_score(y_test, y_proba_lr),
-        roc_auc_score(y_test, y_proba_dt),
-        roc_auc_score(y_test, y_proba_svm)
-    ],
-    'Tuning_Time_sec': [lr_time, dt_time, svm_time]
-}
+    cv = StratifiedKFold(
+        n_splits=args.cv_folds,
+        shuffle=True,
+        random_state=args.random_state,
+    )
 
-summary_df = pd.DataFrame(summary_data)
-print(summary_df.to_string(index=False))
+    model_grids = {
+        "Logistic Regression": (
+            LogisticRegression(max_iter=2000, random_state=args.random_state),
+            {"classifier__C": [0.01, 0.1, 1.0, 10.0]},
+        ),
+        "Decision Tree": (
+            DecisionTreeClassifier(random_state=args.random_state),
+            {
+                "classifier__max_depth": [3, 5, 7, 10, None],
+                "classifier__min_samples_split": [2, 5, 10],
+                "classifier__min_samples_leaf": [1, 2, 4],
+                "classifier__criterion": ["gini", "entropy"],
+            },
+        ),
+        "Support Vector Machine": (
+            SVC(kernel="rbf", probability=True, random_state=args.random_state),
+            {
+                "classifier__C": [0.1, 1, 10, 100],
+                "classifier__gamma": [0.001, 0.01, 0.1, 1],
+            },
+        ),
+    }
 
-# ============================================================
-# 9. VISUALIZATION 1: ROC CURVES COMPARISON
-# ============================================================
-plt.figure(figsize=(10, 8))
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    all_results: dict[str, dict[str, Any]] = {}
+    summary_rows: list[dict[str, Any]] = []
 
-# ROC Curves
-fpr_lr, tpr_lr, _ = roc_curve(y_test, y_proba_lr)
-fpr_dt, tpr_dt, _ = roc_curve(y_test, y_proba_dt)
-fpr_svm, tpr_svm, _ = roc_curve(y_test, y_proba_svm)
+    for name, (classifier, parameter_grid) in model_grids.items():
+        pipeline = build_pipeline(classifier, args.random_state)
+        search = GridSearchCV(
+            estimator=pipeline,
+            param_grid=parameter_grid,
+            scoring="f1",
+            cv=cv,
+            n_jobs=args.n_jobs,
+            refit=True,
+            error_score="raise",
+            return_train_score=False,
+        )
+        metrics, predictions, probabilities = evaluate_model(
+            name, search, x_train, y_train, x_test, y_test
+        )
+        summary_rows.append(metrics)
+        all_results[name] = {
+            "metrics": metrics,
+            "predictions": predictions,
+            "probabilities": probabilities,
+        }
 
-plt.plot(fpr_lr, tpr_lr, label=f'Logistic Regression (AUC = {roc_auc_score(y_test, y_proba_lr):.4f})', linewidth=2)
-plt.plot(fpr_dt, tpr_dt, label=f'Decision Tree (AUC = {roc_auc_score(y_test, y_proba_dt):.4f})', linewidth=2)
-plt.plot(fpr_svm, tpr_svm, label=f'SVM (AUC = {roc_auc_score(y_test, y_proba_svm):.4f})', linewidth=2)
-plt.plot([0, 1], [0, 1], 'k--', label='Random Classifier (AUC = 0.5)', linewidth=1)
+    summary = pd.DataFrame(summary_rows)
+    summary.to_csv(args.output_dir / "metrics_comparison.csv", index=False)
+    with (args.output_dir / "metrics_comparison.json").open(
+        "w", encoding="utf-8"
+    ) as file:
+        json.dump(summary_rows, file, indent=2)
 
-plt.xlabel('False Positive Rate (1 - Specificity)', fontsize=12)
-plt.ylabel('True Positive Rate (Recall)', fontsize=12)
-plt.title('ROC Curves: Model Comparison for Credit Card Fraud Detection', fontsize=14, fontweight='bold')
-plt.legend(loc='lower right', fontsize=10)
-plt.grid(alpha=0.3)
-plt.savefig('model_comparison_roc.png', dpi=300, bbox_inches='tight')
-print("\n✓ Figure saved: model_comparison_roc.png")
-plt.show()
+    save_visualisations(args.output_dir, y_test, all_results)
+    print("\nSaved outputs:")
+    for output in sorted(args.output_dir.iterdir()):
+        if output.is_file():
+            print(f"  {output}")
+    print("\nEvaluation complete. Review precision and recall together.")
+    print("The preferred operating point depends on the cost of missed fraud")
+    print("versus the cost of investigating legitimate transactions.")
 
-# ============================================================
-# 10. VISUALIZATION 2: PERFORMANCE BAR CHART
-# ============================================================
-metrics = ['Precision', 'Recall', 'F1-Score', 'AUC-ROC']
-lr_scores = [precision_score(y_test, y_pred_lr), recall_score(y_test, y_pred_lr), 
-             f1_score(y_test, y_pred_lr), roc_auc_score(y_test, y_proba_lr)]
-dt_scores = [precision_score(y_test, y_pred_dt), recall_score(y_test, y_pred_dt), 
-             f1_score(y_test, y_pred_dt), roc_auc_score(y_test, y_proba_dt)]
-svm_scores = [precision_score(y_test, y_pred_svm), recall_score(y_test, y_pred_svm), 
-              f1_score(y_test, y_pred_svm), roc_auc_score(y_test, y_proba_svm)]
 
-x = np.arange(len(metrics))
-width = 0.25
-
-fig, ax = plt.subplots(figsize=(12, 6))
-rects1 = ax.bar(x - width, lr_scores, width, label='Logistic Regression', color='blue')
-rects2 = ax.bar(x, dt_scores, width, label='Decision Tree', color='green')
-rects3 = ax.bar(x + width, svm_scores, width, label='SVM', color='orange')
-
-ax.set_ylabel('Score', fontsize=12)
-ax.set_title('Model Performance Comparison', fontsize=14, fontweight='bold')
-ax.set_xticks(x)
-ax.set_xticklabels(metrics)
-ax.legend()
-ax.set_ylim(0, 1.1)
-
-# Add value labels on bars
-for rects in [rects1, rects2, rects3]:
-    for rect in rects:
-        height = rect.get_height()
-        ax.annotate(f'{height:.3f}', xy=(rect.get_x() + rect.get_width()/2, height),
-                    xytext=(0, 3), textcoords="offset points", ha='center', va='bottom', fontsize=8)
-
-plt.tight_layout()
-plt.savefig('model_comparison_barchart.png', dpi=300, bbox_inches='tight')
-print("✓ Figure saved: model_comparison_barchart.png")
-plt.show()
-
-# ============================================================
-# 11. CONFUSION MATRICES FOR ALL MODELS
-# ============================================================
-fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-
-models = [('Logistic Regression', y_pred_lr), ('Decision Tree', y_pred_dt), ('SVM', y_pred_svm)]
-
-for idx, (name, y_pred) in enumerate(models):
-    cm = confusion_matrix(y_test, y_pred)
-    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', ax=axes[idx],
-                xticklabels=['Legitimate', 'Fraud'], yticklabels=['Legitimate', 'Fraud'])
-    axes[idx].set_title(f'{name}', fontsize=12, fontweight='bold')
-    axes[idx].set_xlabel('Predicted Label')
-    axes[idx].set_ylabel('True Label')
-
-plt.suptitle('Confusion Matrices: Model Comparison', fontsize=14, fontweight='bold')
-plt.tight_layout()
-plt.savefig('model_comparison_confusion_matrices.png', dpi=300, bbox_inches='tight')
-print("✓ Figure saved: model_comparison_confusion_matrices.png")
-plt.show()
-
-# ============================================================
-# 12. CROSS-VALIDATION RESULTS
-# ============================================================
-print("\n" + "="*70)
-print("CROSS-VALIDATION RESULTS (5-FOLD CV ON TRAINING SET)")
-print("="*70)
-
-cv_lr = cross_val_score(LogisticRegression(random_state=42, max_iter=1000), 
-                         X_train_scaled, y_train_balanced, cv=5, scoring='f1')
-cv_dt = cross_val_score(DecisionTreeClassifier(**dt_grid.best_params_, random_state=42), 
-                         X_train_scaled, y_train_balanced, cv=5, scoring='f1')
-cv_svm = cross_val_score(SVC(kernel='rbf', C=svm_grid.best_params_['C'], 
-                              gamma=svm_grid.best_params_['gamma'], random_state=42), 
-                         X_train_scaled, y_train_balanced, cv=5, scoring='f1')
-
-print(f"Logistic Regression CV F1: {cv_lr.mean():.4f} (+/- {cv_lr.std():.4f})")
-print(f"Decision Tree CV F1: {cv_dt.mean():.4f} (+/- {cv_dt.std():.4f})")
-print(f"SVM CV F1: {cv_svm.mean():.4f} (+/- {cv_svm.std():.4f})")
-
-print("\n" + "="*70)
-print("PROJECT COMPLETE")
-print("="*70)
+if __name__ == "__main__":
+    main()
